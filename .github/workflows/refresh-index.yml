@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
+    inputs:
+      revalidate_all:
+        description: Re-download and verify all published ZIPs
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -22,16 +27,26 @@ jobs:
         with:
           python-version: '3.12'
       - name: Validate registered sources and rebuild aggregate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVALIDATE_ALL: ${{ inputs.revalidate_all }}
         run: |
-          python scripts/kemo_index.py build --refresh
+          if [ "$REVALIDATE_ALL" = "true" ]; then
+            python scripts/kemo_index.py build --revalidate-all
+          else
+            python scripts/kemo_index.py build --refresh
+          fi
       - name: Commit refreshed snapshots and index
         run: |
-          if git diff --quiet; then
+          git add -- kemo-index.json
+          for directory in sources/approved reports/approved; do
+            if [ -d "$directory" ]; then git add -- "$directory"; fi
+          done
+          if git diff --cached --quiet; then
             echo "索引没有变化。"
             exit 0
           fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add kemo-index.json registry.json candidates.json sources reports
           git commit -m 'chore: refresh community capability index'
           git push

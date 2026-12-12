@@ -28,12 +28,15 @@ jobs:
           python scripts/kemo_index.py discover --validate --limit 25
       - name: Commit candidate pool
         run: |
-          if git diff --quiet; then
+          git add -- candidates.json
+          for directory in sources/candidate reports/candidate; do
+            if [ -d "$directory" ]; then git add -- "$directory"; fi
+          done
+          if git diff --cached --quiet; then
             echo "候选池没有变化。"
             exit 0
           fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add candidates.json sources reports
           git commit -m 'chore: discover validated capability candidates'
           git push

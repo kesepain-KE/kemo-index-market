@@ -40,8 +40,7 @@ jobs:
       - name: Validate repository and create candidate PR
         id: validate
         env:
-          SUBMISSION: ${{ steps.submission.outputs.repository }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set +e
           repository=$(python -c 'import json; print(json.load(open("submission.json"))["repository"])')
@@ -67,8 +66,8 @@ jobs:
           delete-branch: true
           add-paths: |
             candidates.json
-            sources/
-            reports/
+            sources/candidate/
+            reports/candidate/
           commit-message: 'chore: add validated capability source candidate'
           title: '候选能力源：issue #${{ github.event.issue.number }}'
           body: |
@@ -79,6 +78,7 @@ jobs:
       - name: Comment on issue
         if: always()
         env:
+          GH_TOKEN: ${{ github.token }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
         run: |
           python - <<'PY'
