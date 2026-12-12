@@ -28,16 +28,19 @@
 
 ```powershell
 python scripts/kemo_index.py build --refresh
-python scripts/kemo_index.py build
 ```
 
 确认 `kemo-index.json` 包含预期条目。
 
+正式快照在 `sources/approved/<owner>/<repo>.json`；候选快照在 `sources/candidate/<owner>/<repo>.json`，不会被用于正式汇总。旧的扁平快照不参与回退，初次切换需重新刷新正式来源。
+
+刷新先读取当前作者索引。只有同一正式来源、分支、条目和包摘要均相同，且 ZIP 在 24 小时内完成了校验，才复用校验结果。维护者可运行 `python scripts/kemo_index.py build --revalidate-all`，或启动 Refresh index 时选中全量复验，绕过缓存。未带刷新参数的构建只用于本地检查生成结果。
+
 ## 下架
 
 1. 从 `registry.json` 移除来源。
-2. 删除 `sources/<owner>-<repo>.json`。
-3. 保留或更新 `reports/<owner>-<repo>.json`，记录下架原因。
+2. 保留正式快照用于追溯；不在登记表里的来源不会再参与构建。
+3. 保留或更新 `reports/approved/<owner>/<repo>.json`，记录下架原因。
 4. 重新生成并提交索引。
 
 下架不会卸载用户已安装的能力。
