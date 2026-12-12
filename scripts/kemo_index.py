@@ -17,11 +17,12 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -40,6 +41,7 @@ SCOPES = {"user", "shared", "global"}
 SECRET = re.compile(r"(?:api[_-]?key|token|password|secret|private[_-]?key)\s*[:=]\s*\S{8,}", re.I)
 MATCH_KEYS = ("id", "name", "version", "primary_kind", "compatibility")
 MATCH_SETS = ("kinds", "supported_scopes", "permissions")
+PACKAGE_RECHECK = timedelta(hours=24)
 
 
 class IndexError_(RuntimeError):
@@ -235,7 +237,7 @@ def parse_index(data: bytes) -> list[dict]:
 def absolute_package_url(value: str, base: str) -> str:
     url = urllib.parse.urljoin(base, value)
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port not in (None, 443):
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.port not in (None, 443):
         raise IndexError_("package_url 必须是不含凭据的默认端口 HTTPS 地址")
     return url
 
@@ -282,22 +284,51 @@ def inspect_package(data: bytes, entry: dict) -> None:
         raise IndexError_("包内清单疑似包含凭据")
 
 
-def source_slug(repository: str) -> str:
-    return repository.replace("/", "-")
+def source_file(root: Path, directory: str, repository: str, *, candidate: bool = False) -> Path:
+    owner, name = repository.casefold().split("/")
+    return root / directory / ("candidate" if candidate else "approved") / owner / f"{name}.json"
 
 
-def validate_repository(repository: str, branch: str | None = None) -> dict:
+def validate_repository(repository: str, branch: str | None = None, *,
+                        previous: dict | None = None, partial: bool = False) -> dict:
     repository = repository_name(repository)
     selected_branch, commit = repository_info(repository, branch)
+    if previous is not None and previous["branch"] != selected_branch:
+        previous = None
     index_url = f"{RAW}/{repository}/{commit}/kemo-index.json"
     raw_index, _ = fetch(index_url, limit=INDEX_MAX)
     entries = parse_index(raw_index)
-    packages = []
+    cached = {(item["id"], item["version"]): item for item in previous["packages"]} if previous else {}
+    verified = previous.get("verified_at", {}) if previous else {}
+    packages, unavailable, errors = [], [], []
+    verified_at = {}
+    checked = datetime.now(timezone.utc)
     for original in entries:
         entry = dict(original)
-        entry["package_url"] = absolute_package_url(entry["package_url"], index_url)
-        package, _final_url = fetch(entry["package_url"], limit=PACKAGE_MAX)
-        inspect_package(package, entry)
+        identity = entry["id"], entry["version"]
+        key = ":".join(identity)
+        try:
+            entry["package_url"] = absolute_package_url(entry["package_url"], index_url)
+        except (IndexError_, ValueError) as exc:
+            if not partial:
+                raise
+            unavailable.append(entry)
+            errors.append({"id": entry["id"], "version": entry["version"], "error": str(exc)})
+            continue
+        try:
+            last = verified.get(key)
+            if cached.get(identity) == entry and recent_verification(last, checked):
+                verified_at[key] = last
+            else:
+                package, _final_url = fetch(entry["package_url"], limit=PACKAGE_MAX)
+                inspect_package(package, entry)
+                verified_at[key] = now()
+        except (IndexError_, OSError, ValueError, TypeError) as exc:
+            if not partial:
+                raise
+            unavailable.append(entry)
+            errors.append({"id": entry["id"], "version": entry["version"], "error": str(exc)})
+            continue
         # Release downloads redirect to signed, expiring URLs. Keep the stable
         # author-provided URL in the published index, not that temporary URL.
         packages.append(entry)
@@ -308,7 +339,18 @@ def validate_repository(repository: str, branch: str | None = None) -> dict:
         "commit": commit,
         "validated_at": now(),
         "packages": packages,
+        "unavailable_packages": unavailable,
+        "verified_at": verified_at,
+        "package_errors": errors,
     }
+
+
+def recent_verification(value: Any, checked: datetime) -> bool:
+    try:
+        elapsed = checked - datetime.fromisoformat(value)
+    except (ValueError, TypeError):
+        return False
+    return timedelta(0) <= elapsed < PACKAGE_RECHECK
 
 
 def load_registry(root: Path) -> list[dict]:
@@ -317,7 +359,9 @@ def load_registry(root: Path) -> list[dict]:
         raise IndexError_("registry.json 格式不正确")
     seen = set()
     for item in document["repositories"]:
-        if not isinstance(item, dict) or not isinstance(item.get("repository"), str):
+        if (not isinstance(item, dict) or not isinstance(item.get("repository"), str)
+                or item.get("status", "approved") != "approved"
+                or (item.get("branch") is not None and not isinstance(item["branch"], str))):
             raise IndexError_("registry.json 来源格式不正确")
         name = repository_name(item["repository"])
         if name.casefold() in seen:
@@ -326,68 +370,116 @@ def load_registry(root: Path) -> list[dict]:
     return document["repositories"]
 
 
-def save_snapshot(root: Path, snapshot: dict, *, stale: bool | None = None) -> None:
+def save_snapshot(root: Path, snapshot: dict, *, stale: bool | None = None, candidate: bool = False) -> None:
     snapshot = dict(snapshot)
     snapshot["stale"] = bool(snapshot.get("stale")) if stale is None else stale
-    write_json(root / "sources" / f"{source_slug(snapshot['repository'])}.json", snapshot)
+    write_json(source_file(root, "sources", snapshot["repository"], candidate=candidate), snapshot)
 
 
-def build(root: Path, *, refresh: bool) -> dict:
+def snapshot_entries(snapshot: dict) -> list[dict]:
+    entries = [*snapshot["packages"], *snapshot.get("unavailable_packages", [])]
+    return parse_index(json.dumps({"schema_version": 1, "packages": entries}).encode())
+
+
+def approved_snapshot(root: Path, repository: str, branch: str | None) -> dict | None:
+    path = source_file(root, "sources", repository)
+    if not path.is_file():
+        return None
+    value = read_json(path)
+    if (not isinstance(value, dict) or value.get("schema_version") != 1
+            or str(value.get("repository", "")).casefold() != repository.casefold()
+            or not isinstance(value.get("branch"), str)
+            or not isinstance(value.get("verified_at", {}), dict)
+            or value.get("requested_branch") != branch or (branch and value.get("branch") != branch)):
+        raise IndexError_("正式来源快照与登记的仓库或分支不一致")
+    snapshot_entries(value)
+    return value
+
+
+def build(root: Path, *, refresh: bool, revalidate_all: bool = False) -> dict:
     packages: list[dict] = []
+    unavailable: list[dict] = []
     reports = []
     owners: dict[tuple[str, str], str] = {}
     for item in load_registry(root):
         repository = repository_name(item["repository"])
-        path = root / "sources" / f"{source_slug(repository)}.json"
+        branch = item.get("branch")
+        previous = None
+        error = None
         try:
-            snapshot = validate_repository(repository, item.get("branch")) if refresh or not path.exists() else read_json(path)
-            if snapshot.get("repository") != repository or snapshot.get("schema_version") != 1:
-                raise IndexError_("来源快照身份不正确")
-            if not isinstance(snapshot.get("packages"), list):
-                raise IndexError_("来源快照缺少 packages")
-            # Validate even cached rows before publishing them.
-            entries = parse_index(json.dumps({"schema_version": 1, "packages": snapshot["packages"]}).encode())
-            save_snapshot(root, snapshot)
-            status = "ready"
-            error = None
+            previous = approved_snapshot(root, repository, branch)
         except (IndexError_, OSError, ValueError, KeyError, TypeError) as exc:
             error = str(exc)
-            if path.exists():
-                try:
-                    snapshot = read_json(path)
-                    entries = parse_index(json.dumps({"schema_version": 1, "packages": snapshot["packages"]}).encode())
-                    save_snapshot(root, snapshot, stale=True)
-                    status = "stale"
-                except (IndexError_, OSError, ValueError, KeyError, TypeError):
-                    entries = []
-                    status = "error"
+        snapshot = previous
+        if refresh:
+            try:
+                reusable = previous if previous and not (revalidate_all or previous.get("stale")) else None
+                snapshot = validate_repository(repository, branch, previous=reusable, partial=True)
+                snapshot.update(requested_branch=branch, stale=False)
+                snapshot_entries(snapshot)
+                save_snapshot(root, snapshot)
+                error = None
+            except (IndexError_, OSError, ValueError, KeyError, TypeError) as exc:
+                error = str(exc)
+                snapshot = previous
+                if snapshot is not None:
+                    snapshot = {**snapshot, "stale": True, "source_error": error}
+                    save_snapshot(root, snapshot)
+        status = "error"
+        entries, blocked = [], []
+        if snapshot is not None:
+            if snapshot.get("stale"):
+                blocked = snapshot_entries(snapshot)
+                status = "stale"
+                error = error or snapshot.get("source_error")
             else:
-                entries = []
-                status = "error"
-        for entry in entries:
+                entries = snapshot["packages"]
+                blocked = snapshot.get("unavailable_packages", [])
+                status = "partial" if snapshot.get("package_errors") else "ready"
+        elif not error:
+            error = "没有与登记匹配的正式快照，请先刷新"
+        for entry in (*entries, *blocked):
             key = (entry["id"], entry["version"])
             if key in owners:
                 raise IndexError_(f"能力版本冲突：{key[0]} {key[1]}（{owners[key]} 与 {repository}）")
             owners[key] = repository
-            packages.append(entry)
+        packages.extend(entries)
+        unavailable.extend(blocked)
         report = {"repository": repository, "status": status, "checked_at": now(), "error": error}
+        if snapshot and snapshot.get("package_errors"):
+            report["package_errors"] = snapshot["package_errors"]
         reports.append(report)
-        write_json(root / "reports" / f"{source_slug(repository)}.json", report)
+        write_json(source_file(root, "reports", repository), report)
     packages.sort(key=lambda item: (item["id"], item["version"]))
-    if len(packages) > 500:
+    unavailable.sort(key=lambda item: (item["id"], item["version"]))
+    if len(packages) + len(unavailable) > 500:
         raise IndexError_("汇总索引超过每源 500 项限制，请先拆分索引")
     document = {"schema_version": 1, "packages": packages}
-    encoded = json.dumps(document, ensure_ascii=False, indent=2).encode()
+    if unavailable:
+        document["unavailable_packages"] = [
+            {key: value for key, value in entry.items() if key not in {"sha256", "package_url"}}
+            for entry in unavailable
+        ]
+    if any(report["status"] in {"error", "stale"} for report in reports):
+        document["incomplete"] = True
+    encoded = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode()
     if len(encoded) > INDEX_MAX:
         raise IndexError_("汇总索引超过 2 MiB")
-    write_json(root / "kemo-index.json", document)
+    fd, name = tempfile.mkstemp(dir=root, prefix=".kemo-index-")
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encoded)
+        temporary.replace(root / "kemo-index.json")
+    finally:
+        temporary.unlink(missing_ok=True)
     return {"packages": len(packages), "sources": reports}
 
 
 def add_candidate(root: Path, repository: str, *, discovered_by: str, branch: str | None = None) -> dict:
     repository = repository_name(repository)
     snapshot = validate_repository(repository, branch)
-    save_snapshot(root, snapshot)
+    save_snapshot(root, snapshot, candidate=True)
     path = root / "candidates.json"
     document = read_json(path)
     if document.get("schema_version") != 1 or not isinstance(document.get("candidates"), list):
@@ -398,7 +490,7 @@ def add_candidate(root: Path, repository: str, *, discovered_by: str, branch: st
     candidates.append(candidate)
     candidates.sort(key=lambda item: item["repository"].casefold())
     write_json(path, {"schema_version": 1, "candidates": candidates})
-    write_json(root / "reports" / f"{source_slug(repository)}.json", {
+    write_json(source_file(root, "reports", repository, candidate=True), {
         "repository": repository, "status": "validated", "checked_at": now(), "error": None,
     })
     return candidate
@@ -462,6 +554,7 @@ def main(argv: list[str] | None = None) -> int:
     validate.add_argument("--branch")
     build_parser = sub.add_parser("build", help="由正式登记表生成汇总索引")
     build_parser.add_argument("--refresh", action="store_true", help="重新请求并校验所有正式来源")
+    build_parser.add_argument("--revalidate-all", action="store_true", help="刷新正式来源并重新下载校验全部 ZIP")
     search = sub.add_parser("discover", help="通过 gh CLI 搜索候选仓库")
     search.add_argument("--query", default="filename:kemo-index.json kemo-agent")
     search.add_argument("--validate", action="store_true", help="下载并校验候选，而不是仅登记")
@@ -475,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
             count = discover(args.root, args.query, validate=args.validate, limit=args.limit)
             print(f"新增候选仓库：{count}")
         else:
-            report = build(args.root, refresh=args.refresh)
+            report = build(args.root, refresh=args.refresh or args.revalidate_all, revalidate_all=args.revalidate_all)
             print(f"汇总索引生成完成：{report['packages']} 个版本，{len(report['sources'])} 个来源")
         return 0
     except (IndexError_, OSError, ValueError, subprocess.SubprocessError) as exc:

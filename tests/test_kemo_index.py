@@ -7,6 +7,7 @@ import json
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -126,8 +127,8 @@ class ValidationTests(unittest.TestCase):
         with patch.object(market, "validate_repository", return_value=snapshot):
             candidate = market.add_candidate(path, "alice/notes", discovered_by="test")
         self.assertEqual(candidate["status"], "pending_review")
-        self.assertEqual(market.read_json(path / "sources/alice-notes.json")["repository"], "alice/notes")
-        self.assertEqual(market.read_json(path / "reports/alice-notes.json")["status"], "validated")
+        self.assertEqual(market.read_json(path / "sources/candidate/alice/notes.json")["repository"], "alice/notes")
+        self.assertEqual(market.read_json(path / "reports/candidate/alice/notes.json")["status"], "validated")
         self.assertEqual(market.read_json(path / "candidates.json")["candidates"][0]["repository"], "alice/notes")
 
     def test_discover_skips_invalid_candidate_and_keeps_searching(self):
@@ -196,16 +197,93 @@ class BuildTests(unittest.TestCase):
         market.save_snapshot(self.root, self.snapshot())
         with patch.object(market, "validate_repository", side_effect=market.IndexError_("source offline")):
             report = market.build(self.root, refresh=True)
-        self.assertEqual(report["packages"], 1)
+        self.assertEqual(report["packages"], 0)
         self.assertEqual(report["sources"][0]["status"], "stale")
-        self.assertTrue(market.read_json(self.root / "sources/alice-notes.json")["stale"])
+        self.assertTrue(market.read_json(self.root / "sources/approved/alice/notes.json")["stale"])
+        published = (self.root / "kemo-index.json").read_bytes()
+        self.assertEqual(market.parse_index(published), [])
+        data = market.parse_json(published, "result")
+        self.assertTrue(data["incomplete"])
+        self.assertEqual(data["unavailable_packages"][0]["id"], "alice-notes")
+        self.assertNotIn("package_url", data["unavailable_packages"][0])
+        self.assertNotIn("sha256", data["unavailable_packages"][0])
+        self.assertEqual(market.build(self.root, refresh=False)["sources"][0]["status"], "stale")
 
     def test_refresh_success_clears_stale_marker(self):
         market.write_json(self.root / "registry.json", {"schema_version": 1, "repositories": [{"repository": "alice/notes"}]})
         market.save_snapshot(self.root, self.snapshot(), stale=True)
         with patch.object(market, "validate_repository", return_value=self.snapshot()):
             market.build(self.root, refresh=True)
-        self.assertFalse(market.read_json(self.root / "sources/alice-notes.json")["stale"])
+        self.assertFalse(market.read_json(self.root / "sources/approved/alice/notes.json")["stale"])
+
+    def test_same_repository_candidate_cannot_replace_approved_branch_or_legacy_cache(self):
+        repository = "alice/notes"
+        market.write_json(self.root / "registry.json", {"schema_version": 1, "repositories": [
+            {"repository": repository, "branch": "main", "status": "approved"}]})
+        approved = {**self.snapshot(), "requested_branch": "main"}
+        candidate = {**self.snapshot(entries=[entry(id="unreviewed")]), "branch": "next"}
+        market.save_snapshot(self.root, approved)
+        market.write_json(self.root / "sources/alice-notes.json", candidate)
+        with patch.object(market, "validate_repository", return_value=candidate):
+            market.add_candidate(self.root, repository, discovered_by="issue", branch="next")
+        with patch.object(market, "validate_repository", side_effect=market.IndexError_("source offline")):
+            market.build(self.root, refresh=True)
+        live = market.read_json(self.root / "kemo-index.json")
+        self.assertEqual(live["packages"], [])
+        self.assertEqual([row["id"] for row in live["unavailable_packages"]], ["alice-notes"])
+        market.write_json(self.root / "registry.json", {"schema_version": 1, "repositories": [
+            {"repository": repository, "branch": "other", "status": "approved"}]})
+        self.assertEqual(market.build(self.root, refresh=False)["sources"][0]["status"], "error")
+        self.assertNotIn("unavailable_packages", market.read_json(self.root / "kemo-index.json"))
+
+    def test_reuses_recent_verification_but_refresh_applies_deletions_despite_zip_failure(self):
+        market.write_json(self.root / "registry.json", {"schema_version": 1, "repositories": [
+            {"repository": "alice/notes"}]})
+        a, b = entry(), entry(id="removed", package_url="https://example.test/removed.zip")
+        blobs = {}
+        for item in (a, b):
+            raw = package(item)
+            item["sha256"] = hashlib.sha256(raw).hexdigest()
+            blobs[item["package_url"]] = raw
+        current = [a, b]
+        fetched = []
+
+        def fetch(url, *, limit):
+            if url.endswith("kemo-index.json"):
+                return json.dumps({"schema_version": 1, "packages": current}).encode(), url
+            fetched.append(url)
+            if url not in blobs:
+                raise market.IndexError_("ZIP unavailable")
+            return blobs[url], url
+
+        with patch.object(market, "repository_info", return_value=("main", "a" * 40)), \
+                patch.object(market, "fetch", side_effect=fetch):
+            market.build(self.root, refresh=True)
+            self.assertEqual(len(fetched), 2)
+            fetched.clear()
+            market.build(self.root, refresh=True)
+            self.assertEqual(fetched, [])
+
+            snapshot = market.source_file(self.root, "sources", "alice/notes")
+            old = market.read_json(snapshot)
+            expired = (datetime.now(timezone.utc) - market.PACKAGE_RECHECK - timedelta(seconds=1)).isoformat()
+            old["verified_at"]["alice-notes:1.0.0"] = expired
+            market.write_json(snapshot, old)
+            current[:] = [a]
+            raw = blobs.pop(a["package_url"])
+            report = market.build(self.root, refresh=True)
+            self.assertEqual(fetched, [a["package_url"]])
+            self.assertEqual(report["sources"][0]["status"], "partial")
+            live = market.read_json(self.root / "kemo-index.json")
+            self.assertEqual(live["packages"], [])
+            self.assertFalse(live.get("incomplete", False))
+            self.assertEqual([item["id"] for item in live["unavailable_packages"]], [a["id"]])
+
+            blobs[a["package_url"]] = raw
+            market.build(self.root, refresh=True)
+            fetched.clear()
+            market.build(self.root, refresh=True, revalidate_all=True)
+            self.assertEqual(fetched, [a["package_url"]])
 
     def test_duplicate_id_version_fails_build(self):
         market.write_json(self.root / "registry.json", {"schema_version": 1, "repositories": [
