@@ -439,7 +439,21 @@ def discover(root: Path, query: str, *, validate: bool, limit: int) -> int:
     return added
 
 
+def configure_output() -> None:
+    """Keep CLI messages readable on Windows consoles with legacy code pages."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            # Redirected or already-detached streams may not support this.
+            continue
+
+
 def main(argv: list[str] | None = None) -> int:
+    configure_output()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     sub = parser.add_subparsers(dest="command", required=True)

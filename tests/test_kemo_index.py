@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import sys
 import json
 import tempfile
 import unittest
@@ -37,6 +38,25 @@ def package(value: dict) -> bytes:
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("kemo-package.json", json.dumps(manifest))
     return buffer.getvalue()
+
+
+class OutputTests(unittest.TestCase):
+    def test_main_outputs_utf8_when_console_uses_legacy_encoding(self):
+        stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        stderr = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        self.addCleanup(stdout.close)
+        self.addCleanup(stderr.close)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            market.write_json(root / "registry.json", {"schema_version": 1, "repositories": []})
+            market.write_json(root / "candidates.json", {"schema_version": 1, "candidates": []})
+            with patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+                result = market.main(["--root", str(root), "build"])
+            stdout.flush()
+            self.assertEqual(result, 0)
+            output = stdout.buffer.getvalue().decode("utf-8")
+            self.assertIn("汇总索引生成完成", output)
+            self.assertEqual(stderr.buffer.getvalue(), b"")
 
 
 class ValidationTests(unittest.TestCase):
