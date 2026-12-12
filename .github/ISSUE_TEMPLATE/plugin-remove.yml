@@ -1,0 +1,25 @@
+name: Capability removal
+description: 申请下架已收录的能力来源。
+title: "[能力下架] "
+labels: [removal]
+body:
+  - type: input
+    id: repository
+    attributes:
+      label: 仓库地址
+      placeholder: https://github.com/OWNER/REPO
+    validations:
+      required: true
+  - type: textarea
+    id: reason
+    attributes:
+      label: 下架原因
+      description: 例如作者撤回、安全问题、失去维护或许可证变更。
+    validations:
+      required: true
+  - type: input
+    id: contact
+    attributes:
+      label: 联系方式（可选）
+    validations:
+      required: false

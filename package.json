@@ -1,0 +1,13 @@
+{
+  "name": "kemo-index-market",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Community capability index for Kemo Agent",
+  "license": "MIT",
+  "scripts": {
+    "test": "python -m unittest discover -s tests -v",
+    "build": "python scripts/kemo_index.py build",
+    "refresh": "python scripts/kemo_index.py build --refresh",
+    "validate": "python scripts/kemo_index.py validate --repository OWNER/REPO"
+  }
+}

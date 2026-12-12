@@ -1,0 +1,201 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts import kemo_index as market
+
+
+def entry(**changes):
+    value = {
+        "id": "alice-notes",
+        "name": "Notes",
+        "summary": "A test skill",
+        "primary_kind": "skill",
+        "version": "1.0.0",
+        "compatibility": ">=2.2.0,<3.0.0",
+        "supported_scopes": ["user"],
+        "package_url": "https://example.test/notes.zip",
+        "sha256": "0" * 64,
+    }
+    value.update(changes)
+    return value
+
+
+def package(value: dict) -> bytes:
+    manifest = {key: value[key] for key in (*market.MATCH_KEYS, *market.MATCH_SETS) if key in value}
+    manifest.update(schema_version=1, components=[{"kind": value["primary_kind"], "name": "notes",
+                                                  "source": "components/notes.zip", "scope": "user",
+                                                  "target": "notes"}])
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("kemo-package.json", json.dumps(manifest))
+    return buffer.getvalue()
+
+
+class ValidationTests(unittest.TestCase):
+    def test_valid_index_and_duplicate_rejection(self):
+        self.assertEqual(market.parse_index(json.dumps({"schema_version": 1, "packages": [entry()]}).encode()), [entry()])
+        with self.assertRaisesRegex(market.IndexError_, "重复版本"):
+            market.parse_index(json.dumps({"schema_version": 1, "packages": [entry(), entry()]}).encode())
+
+    def test_schema_and_kind_rejection(self):
+        with self.assertRaisesRegex(market.IndexError_, "schema_version"):
+            market.parse_index(b'{"schema_version": 2, "packages": []}')
+        with self.assertRaisesRegex(market.IndexError_, "primary_kind"):
+            market.validate_entry(entry(primary_kind="workflow"))
+        self.assertEqual(market.validate_entry(entry(primary_kind="super_workflow"))["primary_kind"], "super_workflow")
+
+    def test_hash_and_manifest_validation(self):
+        value = entry()
+        data = package(value)
+        value["sha256"] = hashlib.sha256(data).hexdigest()
+        market.inspect_package(data, value)
+        with self.assertRaisesRegex(market.IndexError_, "SHA-256"):
+            market.inspect_package(data, {**value, "sha256": "0" * 64})
+        with self.assertRaisesRegex(market.IndexError_, "不一致"):
+            market.inspect_package(data, {**value, "name": "Other"})
+
+    def test_package_path_and_size_rejection(self):
+        value = entry()
+        with self.assertRaisesRegex(market.IndexError_, "越界"):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as archive:
+                archive.writestr("../kemo-package.json", "{}")
+            market.inspect_package(buffer.getvalue(), {**value, "sha256": hashlib.sha256(buffer.getvalue()).hexdigest()})
+        oversized = b"x" * (market.PACKAGE_MAX + 1)
+        with self.assertRaisesRegex(market.IndexError_, "16 MiB"):
+            market.inspect_package(oversized, {**value, "sha256": hashlib.sha256(oversized).hexdigest()})
+
+    def test_repository_validation_pins_commit_and_checks_package(self):
+        value = entry()
+        data = package(value)
+        value["sha256"] = hashlib.sha256(data).hexdigest()
+        index = json.dumps({"schema_version": 1, "packages": [value]}).encode()
+        calls = []
+
+        def request(url, *, limit, headers=None):
+            calls.append(url)
+            if url.endswith("/kemo-index.json"):
+                return index, url
+            if url.endswith("/notes.zip"):
+                return data, "https://release-assets.githubusercontent.com/github-production/signed/expiring"
+            raise AssertionError(url)
+
+        with patch.object(market, "repository_info", return_value=("main", "a" * 40)), \
+                patch.object(market, "request_bytes", side_effect=request):
+            snapshot = market.validate_repository("alice/notes")
+        self.assertEqual(snapshot["commit"], "a" * 40)
+        self.assertEqual(snapshot["packages"][0]["sha256"], value["sha256"])
+        self.assertEqual(snapshot["packages"][0]["package_url"], value["package_url"])
+        self.assertIn(market.RAW + "/alice/notes/" + "a" * 40 + "/kemo-index.json", calls)
+
+    def test_add_candidate_writes_snapshot_report_and_candidate(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        path = Path(root.name)
+        market.write_json(path / "candidates.json", {"schema_version": 1, "candidates": []})
+        snapshot = {"schema_version": 1, "repository": "alice/notes", "branch": "main",
+                    "commit": "a" * 40, "validated_at": market.now(), "packages": [entry()]}
+        with patch.object(market, "validate_repository", return_value=snapshot):
+            candidate = market.add_candidate(path, "alice/notes", discovered_by="test")
+        self.assertEqual(candidate["status"], "pending_review")
+        self.assertEqual(market.read_json(path / "sources/alice-notes.json")["repository"], "alice/notes")
+        self.assertEqual(market.read_json(path / "reports/alice-notes.json")["status"], "validated")
+        self.assertEqual(market.read_json(path / "candidates.json")["candidates"][0]["repository"], "alice/notes")
+
+    def test_discover_skips_invalid_candidate_and_keeps_searching(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        path = Path(root.name)
+        market.write_json(path / "candidates.json", {"schema_version": 1, "candidates": []})
+        result = type("Result", (), {"returncode": 0, "stdout": json.dumps({"items": [
+            {"repository": {"full_name": "bad/notes"}},
+            {"repository": {"full_name": "good/notes"}},
+        ]})})()
+        def validate(repository, branch=None):
+            if repository == "bad/notes":
+                raise market.IndexError_("invalid package")
+            return {"schema_version": 1, "repository": repository, "branch": "main",
+                    "commit": "a" * 40, "validated_at": market.now(), "packages": [entry()]}
+        with patch.object(market.subprocess, "run", return_value=result), \
+                patch.object(market, "validate_repository", side_effect=validate):
+            count = market.discover(path, "filename:kemo-index.json", validate=True, limit=10)
+        self.assertEqual(count, 1)
+        self.assertEqual(market.read_json(path / "candidates.json")["candidates"][0]["repository"], "good/notes")
+
+    def test_url_and_repository_rejection(self):
+        self.assertEqual(market.repository_name("https://github.com/alice/notes.git"), "alice/notes")
+        for value in ("../notes", "alice", "https://evil.example/alice/notes"):
+            with self.assertRaises(market.IndexError_):
+                market.repository_name(value)
+        for value in ("http://example.test/a.zip", "https://u:p@example.test/a.zip", "https://example.test:8443/a.zip"):
+            with self.assertRaises(market.IndexError_):
+                market.absolute_package_url(value, "https://example.test/index.json")
+
+
+class BuildTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        market.write_json(self.root / "registry.json", {"schema_version": 1, "repositories": []})
+        market.write_json(self.root / "candidates.json", {"schema_version": 1, "candidates": []})
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def snapshot(self, repository="alice/notes", entries=None):
+        return {"schema_version": 1, "repository": repository, "branch": "main", "commit": "a" * 40,
+                "validated_at": market.now(), "stale": False,
+                "packages": entries if entries is not None else [entry()]}
+
+    def test_empty_build(self):
+        report = market.build(self.root, refresh=False)
+        self.assertEqual(report["packages"], 0)
+        self.assertEqual(market.read_json(self.root / "kemo-index.json"), {"schema_version": 1, "packages": []})
+
+    def test_candidate_does_not_enter_formal_index(self):
+        market.write_json(self.root / "candidates.json", {"schema_version": 1, "candidates": [
+            {"repository": "alice/notes", "status": "pending_review"}
+        ]})
+        self.assertEqual(market.build(self.root, refresh=False)["packages"], 0)
+
+    def test_registered_snapshot_is_aggregated(self):
+        market.write_json(self.root / "registry.json", {"schema_version": 1, "repositories": [{"repository": "alice/notes"}]})
+        market.save_snapshot(self.root, self.snapshot())
+        self.assertEqual(market.build(self.root, refresh=False)["packages"], 1)
+
+    def test_failed_refresh_keeps_last_snapshot(self):
+        market.write_json(self.root / "registry.json", {"schema_version": 1, "repositories": [{"repository": "alice/notes"}]})
+        market.save_snapshot(self.root, self.snapshot())
+        with patch.object(market, "validate_repository", side_effect=market.IndexError_("source offline")):
+            report = market.build(self.root, refresh=True)
+        self.assertEqual(report["packages"], 1)
+        self.assertEqual(report["sources"][0]["status"], "stale")
+        self.assertTrue(market.read_json(self.root / "sources/alice-notes.json")["stale"])
+
+    def test_refresh_success_clears_stale_marker(self):
+        market.write_json(self.root / "registry.json", {"schema_version": 1, "repositories": [{"repository": "alice/notes"}]})
+        market.save_snapshot(self.root, self.snapshot(), stale=True)
+        with patch.object(market, "validate_repository", return_value=self.snapshot()):
+            market.build(self.root, refresh=True)
+        self.assertFalse(market.read_json(self.root / "sources/alice-notes.json")["stale"])
+
+    def test_duplicate_id_version_fails_build(self):
+        market.write_json(self.root / "registry.json", {"schema_version": 1, "repositories": [
+            {"repository": "alice/notes"}, {"repository": "bob/notes"}
+        ]})
+        market.save_snapshot(self.root, self.snapshot())
+        market.save_snapshot(self.root, self.snapshot("bob/notes"))
+        with self.assertRaisesRegex(market.IndexError_, "能力版本冲突"):
+            market.build(self.root, refresh=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

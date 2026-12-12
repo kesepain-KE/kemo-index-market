@@ -1,0 +1,87 @@
+name: Validate submission
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: submission-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.event.issue.pull_request == null && contains(github.event.issue.body, '### 能力 ID')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Read submission
+        id: submission
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          python - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          body = os.environ.get("ISSUE_BODY", "")
+          def field(label):
+              match = re.search(r"^###\s+" + re.escape(label) + r"\s*\n+([^\n]+)", body, re.M)
+              return match.group(1).strip() if match else ""
+          Path("submission.json").write_text(json.dumps({"repository": field("仓库地址"), "branch": field("分支（可选）")}), encoding="utf-8")
+          PY
+      - name: Validate repository and create candidate PR
+        id: validate
+        env:
+          SUBMISSION: ${{ steps.submission.outputs.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set +e
+          repository=$(python -c 'import json; print(json.load(open("submission.json"))["repository"])')
+          branch=$(python -c 'import json; print(json.load(open("submission.json"))["branch"])')
+          if [ -z "$repository" ]; then
+            echo "未填写仓库地址。" > validation.txt
+            exit 1
+          fi
+          if [ -n "$branch" ]; then
+            python scripts/kemo_index.py validate --repository "$repository" --branch "$branch" > validation.txt 2>&1
+          else
+            python scripts/kemo_index.py validate --repository "$repository" > validation.txt 2>&1
+          fi
+          status=$?
+          cat validation.txt
+          exit $status
+      - name: Open review pull request
+        if: success()
+        uses: peter-evans/create-pull-request@v6
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          branch: automation/submission-${{ github.event.issue.number }}
+          delete-branch: true
+          commit-message: 'chore: add validated capability source candidate'
+          title: '候选能力源：issue #${{ github.event.issue.number }}'
+          body: |
+            自动校验通过，等待人工审核。此 PR 只登记候选池和来源快照，不会把能力加入正式索引。
+            关联 issue #${{ github.event.issue.number }}。
+
+            校验证明格式、SHA-256 和包内清单一致，不构成安全认证。
+      - name: Comment on issue
+        if: always()
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          text = Path("validation.txt").read_text(encoding="utf-8") if Path("validation.txt").exists() else "校验未执行。"
+          payload = {"body": "### 自动校验结果\n\n" + text[-12000:] + "\n\n校验通过仅代表格式、哈希和清单一致，不代表代码安全。候选需经人工审核后才会进入正式索引。"}
+          Path("comment.json").write_text(json.dumps(payload), encoding="utf-8")
+          PY
+          gh api --method POST "repos/${{ github.repository }}/issues/$ISSUE_NUMBER/comments" --input comment.json
