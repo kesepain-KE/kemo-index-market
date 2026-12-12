@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "packages": [
+    {
+      "id": "alice-field-notes",
+      "name": "田野笔记",
+      "summary": "记录观察、来源和复核清单。",
+      "description": "一个用于整理调研笔记的最小技能示例。请替换为你自己的真实能力信息。",
+      "primary_kind": "skill",
+      "kinds": ["skill"],
+      "version": "1.0.0",
+      "compatibility": ">=2.2.0,<3.0.0",
+      "supported_scopes": ["user"],
+      "permissions": [],
+      "package_url": "https://github.com/alice/kemo-skills/releases/download/v1.0.0/field-notes-1.0.0.zip",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "developer": {
+        "name": "Alice",
+        "avatar_url": "https://github.com/alice.png"
+      },
+      "license": "MIT",
+      "source_url": "https://github.com/alice/kemo-skills",
+      "tags": ["笔记", "研究"],
+      "published_at": "2026-12-12T00:00:00Z"
+    }
+  ]
+}

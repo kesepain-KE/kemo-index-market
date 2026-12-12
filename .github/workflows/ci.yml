@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.10', '3.12']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Compile
+        run: python -m py_compile scripts/kemo_index.py tests/test_kemo_index.py
+      - name: Test
+        run: python -m unittest discover -s tests -v
+      - name: Build index
+        run: python scripts/kemo_index.py build
+      - name: Check generated index
+        shell: bash
+        run: git diff --exit-code -- kemo-index.json

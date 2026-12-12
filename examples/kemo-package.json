@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "alice-field-notes",
+  "name": "田野笔记",
+  "primary_kind": "skill",
+  "kinds": ["skill"],
+  "version": "1.0.0",
+  "compatibility": ">=2.2.0,<3.0.0",
+  "supported_scopes": ["user"],
+  "permissions": [],
+  "components": [
+    {
+      "kind": "skill",
+      "name": "field-notes",
+      "source": "components/field-notes.zip",
+      "scope": "user",
+      "target": "field-notes"
+    }
+  ],
+  "persistent_paths": [],
+  "restart_required": false
+}

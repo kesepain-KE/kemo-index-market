@@ -65,6 +65,10 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           branch: automation/submission-${{ github.event.issue.number }}
           delete-branch: true
+          add-paths: |
+            candidates.json
+            sources/
+            reports/
           commit-message: 'chore: add validated capability source candidate'
           title: '候选能力源：issue #${{ github.event.issue.number }}'
           body: |

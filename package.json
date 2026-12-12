@@ -2,8 +2,19 @@
   "name": "kemo-index-market",
   "version": "1.0.0",
   "private": true,
-  "description": "Community capability index for Kemo Agent",
+  "description": "Public, auditable community capability index for Kemo Agent",
   "license": "MIT",
+  "keywords": [
+    "kemo-agent",
+    "capability-index",
+    "plugin-market",
+    "community"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kesepain-KE/kemo-index-market.git"
+  },
+  "homepage": "https://github.com/kesepain-KE/kemo-index-market#readme",
   "scripts": {
     "test": "python -m unittest discover -s tests -v",
     "build": "python scripts/kemo_index.py build",
