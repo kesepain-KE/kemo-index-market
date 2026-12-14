@@ -25,7 +25,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python scripts/kemo_index.py discover --validate --limit 25
+          python scripts/kemo_index.py discover --validate --limit 25 --defer-on-transient
       - name: Commit candidate pool
         run: |
           git add -- candidates.json
