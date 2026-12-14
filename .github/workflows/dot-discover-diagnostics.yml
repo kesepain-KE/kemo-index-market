@@ -1,0 +1,26 @@
+name: Diagnose candidate discovery
+
+on:
+  push:
+    branches: ['dot/discover-ci-diagnostics']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    if: github.ref == 'refs/heads/dot/discover-ci-diagnostics'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Discover and validate public candidates without publishing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/kemo_index.py discover --validate --limit 25
