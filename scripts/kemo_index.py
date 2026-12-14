@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -496,22 +497,97 @@ def add_candidate(root: Path, repository: str, *, discovered_by: str, branch: st
     return candidate
 
 
+class DiscoveryDeferred(IndexError_):
+    """A transient search condition; nothing has been written."""
+
+
+def search_response(output: str) -> tuple[int | None, dict[str, str], str]:
+    # gh api --include emits a status line, headers, a blank line, then the body.
+    head, sep, body = output.replace("\r\n", "\n").partition("\n\n")
+    first, _, raw_headers = head.partition("\n")
+    match = re.match(r"HTTP/\S+\s+([1-5][0-9]{2})(?:\s|$)", first)
+    if not sep or not match:
+        return None, {}, output
+    allowed = {"retry-after", "x-ratelimit-remaining", "x-ratelimit-reset"}
+    values = {}
+    for line in raw_headers.splitlines():
+        name, _, value = line.partition(":")
+        if name.lower() in allowed:
+            values[name.lower()] = value.strip()
+    return int(match.group(1)), values, body
+
+
+def delay_for_search(status: int | None, headers: dict[str, str], evidence: str,
+                     attempt: int) -> int | None:
+    exhausted = headers.get("x-ratelimit-remaining") == "0"
+    retry_after = headers.get("retry-after", "")
+    reset = headers.get("x-ratelimit-reset", "")
+    throttled = status == 429 or (status == 403 and (
+        exhausted or re.fullmatch(r"[0-9]{1,12}", retry_after) is not None
+        or any(phrase in evidence.lower() for phrase in
+               ("secondary rate limit", "api rate limit exceeded", "rate limit exceeded"))
+    ))
+    if throttled:
+        waits = []
+        if re.fullmatch(r"[0-9]{1,12}", retry_after):
+            waits.append(int(retry_after) + 1)
+        if exhausted and re.fullmatch(r"[0-9]{1,12}", reset):
+            waits.append(max(1, int(reset) - int(time.time()) + 2))
+        if exhausted and not re.fullmatch(r"[0-9]{1,12}", reset):
+            waits.append(60 * (2 ** attempt))
+        return max(waits) if waits else 60 * (2 ** attempt)
+    if status in (500, 502, 503, 504):
+        if re.fullmatch(r"[0-9]{1,12}", retry_after):
+            return max(5 * (2 ** attempt), int(retry_after) + 1)
+        return 5 * (2 ** attempt)
+    return None
+
+
+def search_candidates(query: str) -> list:
+    deadline = time.monotonic() + 150
+    for attempt in range(3):
+        request_budget = max(1, min(25, deadline - time.monotonic()))
+        try:
+            result = subprocess.run(
+                ["gh", "api", "--include", "-X", "GET", "search/code", "-f", f"q={query}",
+                 "-f", "per_page=50"],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=request_budget,
+            )
+        except subprocess.TimeoutExpired:
+            reason, delay = "请求超时", 5 * (2 ** attempt)
+        else:
+            status, headers, body = search_response(result.stdout)
+            if result.returncode:
+                err = getattr(result, "stderr", "") or ""
+                match = re.search(r"\bHTTP\s+([1-5][0-9]{2})\b", err)
+                status = status if status is not None else (int(match.group(1)) if match else None)
+                reason = f"HTTP {status}" if status else f"gh 退出码 {result.returncode}"
+                delay = delay_for_search(status, headers, body[:4096] + err[:4096], attempt)
+                if delay is None:
+                    raise IndexError_(f"GitHub 代码搜索失败（{reason}）")
+            else:
+                document = parse_json(body.encode("utf-8"), "GitHub Search")
+                if not isinstance(document, dict) or not isinstance(document.get("items"), list):
+                    raise IndexError_("GitHub 搜索结果缺少有效的 items")
+                if document.get("incomplete_results") is not True:
+                    return document["items"]
+                reason, delay = "GitHub 返回不完整的搜索结果", 5 * (2 ** attempt)
+        if attempt == 2 or time.monotonic() + delay + 1 >= deadline:
+            raise DiscoveryDeferred(f"{reason}；重试次数或等待预算已用尽")
+        print(f"GitHub 候选搜索暂缓（{reason}），{delay} 秒后重试", file=sys.stderr)
+        time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
 def discover(root: Path, query: str, *, validate: bool, limit: int) -> int:
-    # gh handles its own authentication and prints only search result fields.
-    result = subprocess.run(
-        ["gh", "api", "-X", "GET", "search/code", "-f", f"q={query}", "-f", "per_page=50"],
-        capture_output=True, text=True, timeout=60,
-    )
-    if result.returncode:
-        raise IndexError_("GitHub 搜索失败；请确认已安装并登录 gh CLI，且令牌有代码搜索权限")
-    document = parse_json(result.stdout.encode(), "GitHub Search")
+    items = search_candidates(query)
     path = root / "candidates.json"
     candidates = read_json(path)
     if candidates.get("schema_version") != 1 or not isinstance(candidates.get("candidates"), list):
         raise IndexError_("candidates.json 格式不正确")
     existing = {item["repository"].casefold() for item in candidates["candidates"]}
     added = 0
-    for item in document.get("items", [])[:limit]:
+    for item in items[:limit]:
         repository = item.get("repository", {}).get("full_name")
         if not isinstance(repository, str) or repository.casefold() in existing:
             continue
@@ -559,6 +635,7 @@ def main(argv: list[str] | None = None) -> int:
     search.add_argument("--query", default="filename:kemo-index.json kemo-agent")
     search.add_argument("--validate", action="store_true", help="下载并校验候选，而不是仅登记")
     search.add_argument("--limit", type=int, default=25)
+    search.add_argument("--defer-on-transient", action="store_true", help="临时失败时保留状态，等下次定时运行")
     args = parser.parse_args(argv)
     try:
         if args.command == "validate":
@@ -567,10 +644,19 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "discover":
             count = discover(args.root, args.query, validate=args.validate, limit=args.limit)
             print(f"新增候选仓库：{count}")
+            print("KEMO_DISCOVERY_OK")
         else:
             report = build(args.root, refresh=args.refresh or args.revalidate_all, revalidate_all=args.revalidate_all)
             print(f"汇总索引生成完成：{report['packages']} 个版本，{len(report['sources'])} 个来源")
         return 0
+    except DiscoveryDeferred as exc:
+        if args.defer_on_transient:
+            print(f"KEMO_DISCOVERY_DEFERRED: {exc}", file=sys.stderr)
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print(f"::warning title=Candidate discovery deferred::{exc}")
+            return 0
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
     except (IndexError_, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1
