@@ -1,0 +1,21 @@
+name: Smoke test scheduled candidate discovery
+on:
+  push:
+    branches: ['dot/maintain-index-discovery-smoke']
+permissions:
+  contents: read
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run the discovery command without publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/kemo_index.py discover --validate --limit 25 --defer-on-transient
