@@ -503,7 +503,12 @@ def discover(root: Path, query: str, *, validate: bool, limit: int) -> int:
         capture_output=True, text=True, timeout=60,
     )
     if result.returncode:
-        raise IndexError_("GitHub 搜索失败；请确认已安装并登录 gh CLI，且令牌有代码搜索权限")
+        # Log only allowlisted diagnostics, not raw stderr or response bodies.
+        http_status = re.search(r"\bHTTP\s+([1-5][0-9]{2})\b", result.stderr or "")
+        detail = f"gh 退出码 {result.returncode}"
+        if http_status:
+            detail += f"，HTTP {http_status.group(1)}"
+        raise IndexError_(f"GitHub 代码搜索失败（{detail}）")
     document = parse_json(result.stdout.encode(), "GitHub Search")
     path = root / "candidates.json"
     candidates = read_json(path)
