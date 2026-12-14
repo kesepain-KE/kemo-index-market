@@ -36,9 +36,30 @@ jobs:
           else
             python scripts/kemo_index.py build --refresh
           fi
+      - name: Record monthly refresh heartbeat
+        if: github.event_name == 'schedule'
+        shell: bash
+        run: |
+          python - <<'PY'
+          from datetime import UTC, datetime, timedelta
+          from pathlib import Path
+
+          path = Path("reports/refresh-heartbeat.txt")
+          current = datetime.now(UTC)
+          try:
+              previous = datetime.fromisoformat(path.read_text(encoding="utf-8").strip())
+          except (FileNotFoundError, ValueError):
+              previous = None
+          if previous is None or previous.tzinfo is None or not (
+              timedelta(0) <= current - previous < timedelta(days=30)
+          ):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(current.isoformat(timespec="seconds") + "\n", encoding="utf-8")
+          PY
       - name: Commit refreshed snapshots and index
         run: |
           git add -- kemo-index.json
+          if [ -f reports/refresh-heartbeat.txt ]; then git add -- reports/refresh-heartbeat.txt; fi
           for directory in sources/approved reports/approved; do
             if [ -d "$directory" ]; then git add -- "$directory"; fi
           done
