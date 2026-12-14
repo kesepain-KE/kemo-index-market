@@ -161,6 +161,84 @@ class ValidationTests(unittest.TestCase):
                 market.absolute_package_url(value, "https://example.test/index.json")
 
 
+class SearchRetryTests(unittest.TestCase):
+    @staticmethod
+    def response(status, headers=(), body=None, stderr=""):
+        output = f"HTTP/2.0 {status} status\r\n"
+        output += "".join(f"{name}: {value}\r\n" for name, value in headers)
+        output += "\r\n" + json.dumps(body if body is not None else {"items": []})
+        return market.subprocess.CompletedProcess([], int(status >= 400), output, stderr)
+
+    def test_429_honors_retry_after_and_recovers(self):
+        limited = self.response(429, [("Retry-After", "8")])
+        good = self.response(200, body={"incomplete_results": False, "items": [{"x": 1}]})
+        with patch.object(market.subprocess, "run", side_effect=[limited, good]) as run, \
+                patch.object(market.time, "sleep") as sleep:
+            self.assertEqual(market.search_candidates("query"), [{"x": 1}])
+        sleep.assert_called_once_with(9)
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("--include", run.call_args.args[0])
+
+    def test_exhausted_bucket_respects_later_reset(self):
+        with patch.object(market.time, "time", return_value=1000):
+            self.assertEqual(market.delay_for_search(403, {
+                "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1040", "retry-after": "10",
+            }, "", 0), 42)
+
+    def test_secondary_403_without_headers_waits_one_minute(self):
+        limited = self.response(403, body={"message": "You have exceeded a secondary rate limit"})
+        with patch.object(market.subprocess, "run", side_effect=[limited, self.response(200)]), \
+                patch.object(market.time, "sleep") as sleep:
+            self.assertEqual(market.search_candidates("query"), [])
+        sleep.assert_called_once_with(60)
+
+    def test_permission_403_fails_without_retry_or_dumping_details(self):
+        denied = self.response(403, body={"message": "Resource not accessible; DO_NOT_PRINT"})
+        with patch.object(market.subprocess, "run", return_value=denied) as run, \
+                patch.object(market.time, "sleep") as sleep:
+            with self.assertRaises(market.IndexError_) as ctx:
+                market.search_candidates("query")
+        self.assertNotIsInstance(ctx.exception, market.DiscoveryDeferred)
+        self.assertEqual(str(ctx.exception), "GitHub 代码搜索失败（HTTP 403）")
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_retry_budget_defers_without_writing_and_reports_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            originals = {"registry.json": {"repositories": []}, "candidates.json": {
+                "schema_version": 1, "candidates": [{"repository": "keep/notes"}],
+            }, "kemo-index.json": {"packages": [{"id": "last-good"}]}}
+            for name, value in originals.items():
+                market.write_json(root / name, value)
+            denied = self.response(429, [("Retry-After", "600")])
+            stderr = io.StringIO()
+            with patch.object(market.subprocess, "run", return_value=denied) as run, \
+                    patch.object(market.time, "sleep") as sleep, \
+                    patch.object(sys, "stderr", stderr):
+                self.assertEqual(market.main(["--root", directory, "discover", "--defer-on-transient"]), 0)
+            self.assertIn("KEMO_DISCOVERY_DEFERRED", stderr.getvalue())
+            self.assertEqual(run.call_count, 1)
+            sleep.assert_not_called()
+            self.assertEqual({name: market.read_json(root / name) for name in originals}, originals)
+
+    def test_incomplete_search_does_not_pass_partial_items_to_discovery(self):
+        partial = self.response(200, body={"items": [{"repository": {"full_name": "partial/notes"}}],
+                                           "incomplete_results": True})
+        with patch.object(market.subprocess, "run", return_value=partial) as run, \
+                patch.object(market.time, "sleep"):
+            with self.assertRaises(market.DiscoveryDeferred):
+                market.discover(Path("no-writes"), "query", validate=True, limit=10)
+        self.assertEqual(run.call_count, 3)
+
+    def test_status_can_be_on_stderr_and_empty_stdout(self):
+        failed = market.subprocess.CompletedProcess([], 1, "", "gh: GitHub unavailable (HTTP 503)")
+        with patch.object(market.subprocess, "run", side_effect=[failed, self.response(200)]), \
+                patch.object(market.time, "sleep") as sleep:
+            self.assertEqual(market.search_candidates("query"), [])
+        sleep.assert_called_once_with(5)
+
+
 class BuildTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
