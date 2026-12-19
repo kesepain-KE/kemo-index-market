@@ -200,6 +200,7 @@ def validate_entry(entry: Any) -> dict:
             raise IndexError_(f"{key} 必须是非空字符串")
     if not VERSION.fullmatch(entry["version"]) or not SHA.fullmatch(entry["sha256"]):
         raise IndexError_("version 或 sha256 格式不正确")
+    validate_setup(entry)
     if entry["primary_kind"] not in KINDS:
         raise IndexError_("primary_kind 不是支持的能力类型")
     scopes = entry["supported_scopes"]
@@ -243,6 +244,61 @@ def absolute_package_url(value: str, base: str) -> str:
     return url
 
 
+def validate_setup(entry: dict) -> None:
+    if "setup" not in entry:
+        return
+    spec = entry["setup"]
+    flags = {"external_network", "executes_build", "starts_service"}
+    if (not isinstance(spec, dict) or set(spec) != flags | {
+            "kind", "component", "guide", "guide_sha256", "summary", "runtime_data_policy"}
+            or any(type(spec[k]) is not bool for k in flags)
+            or any(not isinstance(spec[k], str) for k in set(spec) - flags)
+            or spec["kind"] != "external_deployment" or spec["runtime_data_policy"] != "preserve"
+            or not PACKAGE_ID.fullmatch(spec["component"]) or not SHA.fullmatch(spec["guide_sha256"])
+            or not 1 <= len(spec["summary"]) <= 500 or len(spec["guide"]) > 240
+            or PurePosixPath(spec["guide"]).suffix.lower() not in {".md", ".txt"}
+            or any(not p or p.startswith(".") or not p.isprintable() or "\\" in p or ":" in p
+                   for p in spec["guide"].split("/"))
+            or entry.get("method") or entry.get("risk") != "high" or entry.get("supported_scopes") != ["user"]
+            or (spec["external_network"] and not entry.get("network_domains"))):
+        raise IndexError_("外部部署声明无效")
+
+
+def verify_guide(data, manifest_name, manifest, entry):
+    validate_setup(entry)
+    if entry.get("setup") and (manifest.get("risk") != "high" or manifest.get("method")
+                                or manifest.get("network_domains", []) != entry.get("network_domains", [])):
+        raise IndexError_("部署包的风险或网络范围不匹配")
+    if manifest.get("setup") != entry.get("setup"):
+        raise IndexError_("部署声明与索引不符")
+    if not (spec := entry.get("setup")):
+        return
+    try:
+        components = manifest["components"]
+        [component] = [c for c in components if c["name"] == spec["component"]]
+        if any(c["scope"] != "user" for c in components):
+            raise IndexError_("部署组件须为用户作用域")
+        with zipfile.ZipFile(io.BytesIO(data)) as outer:
+            blob = outer.read(str(PurePosixPath(manifest_name).parent / component["source"]))
+        with zipfile.ZipFile(io.BytesIO(blob)) as inner:
+            names = [n for n in inner.namelist() if not n.endswith("/")]
+            if len(names) > ZIP_FILES_MAX or len(names) != len(set(names)):
+                raise IndexError_("组件文件数量超限或路径重复")
+            guide = spec["guide"]
+            if guide not in names and len({n.split("/")[0] for n in names}) == 1:
+                guide = names[0].split("/")[0] + "/" + guide
+            checker = guide[:-len(spec["guide"])] + "scripts/healthcheck.py"
+            if not inner.getinfo(checker).file_size:
+                raise IndexError_("缺少部署健康检查")
+            if inner.getinfo(guide).file_size > 65536:
+                raise IndexError_("部署指南超过 64 KiB")
+            raw = inner.read(guide)
+            if not raw.decode("utf-8-sig").strip() or hashlib.sha256(raw).hexdigest() != spec["guide_sha256"]:
+                raise IndexError_("部署指南为空或摘要不符")
+    except (KeyError, TypeError, ValueError, UnicodeError, zipfile.BadZipFile, RuntimeError) as exc:
+        raise IndexError_("部署组件或指南无效") from exc
+
+
 def inspect_package(data: bytes, entry: dict) -> None:
     if hashlib.sha256(data).hexdigest() != entry["sha256"]:
         raise IndexError_(f"能力包 SHA-256 不匹配：{entry['id']} {entry['version']}")
@@ -271,6 +327,7 @@ def inspect_package(data: bytes, entry: dict) -> None:
     manifest = parse_json(raw, "kemo-package.json")
     if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
         raise IndexError_("包内清单必须使用 schema_version=1")
+    verify_guide(data, manifest_name, manifest, entry)
     for key in MATCH_KEYS:
         if manifest.get(key) != entry[key]:
             raise IndexError_(f"包内清单与索引不一致：{key}")

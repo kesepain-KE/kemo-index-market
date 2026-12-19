@@ -41,6 +41,30 @@ def package(value: dict) -> bytes:
     return buffer.getvalue()
 
 
+class SetupTests(unittest.TestCase):
+    def test_guide_must_match_nested_member(self):
+        spec = dict(kind="external_deployment", component="notes", guide="SETUP.md",
+                    guide_sha256=hashlib.sha256(b"test").hexdigest(), summary="Build", external_network=False,
+                    executes_build=True, starts_service=False, runtime_data_policy="preserve")
+        row = entry(setup=spec, risk="high")
+        def bundle(text):
+            inner, outer = io.BytesIO(), io.BytesIO()
+            with zipfile.ZipFile(inner, "w") as z:
+                z.writestr("SETUP.md", text)
+                z.writestr("scripts/healthcheck.py", "print(1)")
+            with zipfile.ZipFile(outer, "w") as z:
+                z.writestr("kemo-package.json", json.dumps(dict(row, schema_version=1, components=[
+                    dict(name="notes", source="components/main.zip", scope="user")])))
+                z.writestr("components/main.zip", inner.getvalue())
+            raw = outer.getvalue()
+            market.inspect_package(raw, dict(row, sha256=hashlib.sha256(raw).hexdigest()))
+        bundle("test")
+        with self.assertRaises(market.IndexError_):
+            bundle("different")
+        with self.assertRaises(market.IndexError_):
+            market.validate_entry(dict(row, setup=dict(spec, guide="../SETUP.md")))
+
+
 class OutputTests(unittest.TestCase):
     def test_main_outputs_utf8_when_console_uses_legacy_encoding(self):
         stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
