@@ -200,3 +200,5 @@ python scripts/kemo_index.py discover --validate --limit 25
 ## 许可证
 
 仓库代码采用 [MIT License](LICENSE)。收录能力的许可证和版权归各自作者所有，本仓库不会重新许可第三方内容。
+
+[增强部署包与外部依赖审核合同](docs/external-setup.md)
